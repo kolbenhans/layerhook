@@ -45,6 +45,14 @@ a sandboxing/privacy boundary, by design, not an oversight. The only way in
 is a GNOME Shell extension (e.g. "Window Calls") exposing it over D-Bus,
 which the user would have to install separately — not wired up here.
 
+## WoW signal (mail, auction house, chat)
+
+While a window titled `World of Warcraft` has focus, layerhook (Linux, needs `grim`) reads two pixels in the
+screen's top-left corner every 100ms. The `Lotterie` addon draws them (marker + state colour) for mail,
+auction house, chat and whisper input. The result replaces the window title as `wow-state:<mail|auction|chat|whisper>`,
+so add normal rules such as `^wow-state:mail$`. Needs WoW windowed/borderless at the monitor's top-left (scale 1);
+otherwise set `LAYERHOOK_WOW_ORIGIN="x,y"`. Windows reader is not implemented yet.
+
 ## Firmware requirement
 
 This is **not** a generic VIA/Vial tool — it needs two custom raw HID

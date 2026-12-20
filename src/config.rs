@@ -5,6 +5,9 @@ use std::path::PathBuf;
 pub struct Rule {
     pub pattern: String,
     pub layer: u8,
+
+    #[serde(default)]
+    pub mouse_profile: Option<u8>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -21,6 +24,12 @@ pub struct AppConfig {
 
     #[serde(default)]
     pub default_layer: u8,
+
+    #[serde(default)]
+    pub mouse_enabled: bool,
+
+    #[serde(default)]
+    pub mouse_default_profile: u8,
 
     #[serde(default)]
     pub start_minimized: bool,

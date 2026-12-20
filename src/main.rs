@@ -1,13 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use layerhook::config::{AppConfig, DeviceRef, Rule};
-use layerhook::{autostart, hid, tray, window};
+use layerhook::{autostart, hid, pixel, tray, window};
 use qmk_via_api::scan::{scan_keyboards, KeyboardDeviceInfo};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 const LAYER_COUNT: u8 = 10;
-const PATTERN_FIELD_WIDTH: f32 = 440.0;
+const MOUSE_PROFILE_COUNT: u8 = 4;
+const PATTERN_FIELD_WIDTH: f32 = 330.0;
 const LAYER_COMBO_WIDTH: f32 = 110.0;
 const ROW_BUTTON_WIDTH: f32 = 80.0;
 const DRAG_HANDLE_WIDTH: f32 = 22.0;
@@ -16,24 +17,29 @@ const CENTRAL_PANEL_MARGIN: f32 = 8.0;
 const MIN_WINDOW_WIDTH: f32 = 640.0;
 const MAX_WINDOW_WIDTH: f32 = 4000.0;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const WOW_SIGNAL_INTERVAL: Duration = Duration::from_millis(100);
 
 const GUI_REPAINT_INTERVAL: Duration = Duration::from_secs(2);
 
 struct Shared {
     rules: Vec<Rule>,
     default_layer: u8,
+    mouse_enabled: bool,
+    mouse_default_profile: u8,
     device: Option<KeyboardDeviceInfo>,
     last_title: Option<String>,
     last_layer_sent: Option<u8>,
+    last_profile_sent: Option<u8>,
     hid_error: Option<String>,
+    mouse_error: Option<String>,
 }
 
 fn pattern_matches(pattern: &str, title: &str) -> bool {
     fancy_regex::Regex::new(&format!("(?i){pattern}")).is_ok_and(|re| re.is_match(title).unwrap_or(false))
 }
 
-fn resolve_layer(rules: &[Rule], title: &str) -> Option<u8> {
-    rules.iter().find(|r| pattern_matches(&r.pattern, title)).map(|r| r.layer)
+fn resolve_rule<'a>(rules: &'a [Rule], title: &str) -> Option<&'a Rule> {
+    rules.iter().find(|r| pattern_matches(&r.pattern, title))
 }
 
 fn open_device(api: &hidapi::HidApi, dev: &KeyboardDeviceInfo) -> Option<hidapi::HidDevice> {
@@ -48,22 +54,29 @@ fn spawn_matcher(shared: Arc<Mutex<Shared>>) {
     window::watch(tx);
 
     std::thread::spawn(move || {
-        let Ok(api) = hidapi::HidApi::new() else { return };
+        let Ok(mut api) = hidapi::HidApi::new() else { return };
         let mut last_title: Option<String> = None;
         loop {
-            match rx.recv_timeout(POLL_INTERVAL) {
+            let wow_focused = last_title.as_deref().is_some_and(|t| t.to_lowercase().contains("world of warcraft"));
+            match rx.recv_timeout(if wow_focused { WOW_SIGNAL_INTERVAL } else { POLL_INTERVAL }) {
                 Ok(title) => last_title = title,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
             }
-            let title = last_title.clone();
-
-            let (rules, default_layer, device, last_layer_sent) = {
-                let s = shared.lock().unwrap();
-                (s.rules.clone(), s.default_layer, s.device.clone(), s.last_layer_sent)
+            let wow_focused = last_title.as_deref().is_some_and(|t| t.to_lowercase().contains("world of warcraft"));
+            let title = match wow_focused.then(pixel::read_state).flatten() {
+                Some(state) => Some(format!("wow-state:{state}")),
+                None => last_title.clone(),
             };
 
-            let target_layer = title.as_deref().and_then(|t| resolve_layer(&rules, t)).unwrap_or(default_layer);
+            let (rules, default_layer, device, last_layer_sent, mouse_enabled, mouse_default, last_profile_sent) = {
+                let s = shared.lock().unwrap();
+                (s.rules.clone(), s.default_layer, s.device.clone(), s.last_layer_sent, s.mouse_enabled, s.mouse_default_profile, s.last_profile_sent)
+            };
+
+            let rule = title.as_deref().and_then(|t| resolve_rule(&rules, t));
+            let target_layer = rule.map_or(default_layer, |r| r.layer);
+            let target_profile = rule.and_then(|r| r.mouse_profile).unwrap_or(mouse_default);
 
             let mut attempted = false;
             let mut hid_error = None;
@@ -81,6 +94,25 @@ fn spawn_matcher(shared: Arc<Mutex<Shared>>) {
                 }
             }
 
+            let mut mouse_attempted = false;
+            let mut mouse_error = None;
+            if mouse_enabled && Some(target_profile) != last_profile_sent {
+                mouse_attempted = true;
+                let mut handle = hid::open_mouse(&api);
+                if handle.is_none() {
+                    let _ = api.refresh_devices();
+                    handle = hid::open_mouse(&api);
+                }
+                match handle {
+                    Some(handle) => {
+                        if let Err(e) = hid::set_mouse_profile(&handle, target_profile) {
+                            mouse_error = Some(e);
+                        }
+                    }
+                    None => mouse_error = Some("Mouse unreachable".to_string()),
+                }
+            }
+
             let mut s = shared.lock().unwrap();
             s.last_title = title;
             if attempted {
@@ -88,6 +120,14 @@ fn spawn_matcher(shared: Arc<Mutex<Shared>>) {
                 if hid_error.is_none() {
                     s.last_layer_sent = Some(target_layer);
                 }
+            }
+            if mouse_attempted {
+                s.mouse_error = mouse_error.clone();
+                if mouse_error.is_none() {
+                    s.last_profile_sent = Some(target_profile);
+                }
+            } else if !mouse_enabled {
+                s.mouse_error = None;
             }
         }
     });
@@ -98,6 +138,9 @@ struct App {
     selected_device: Option<usize>,
     rules: Vec<Rule>,
     default_layer: u8,
+    mouse_enabled: bool,
+    mouse_default_profile: u8,
+    new_mouse_profile: Option<u8>,
     autostart: bool,
     start_minimized: bool,
     always_on_top: bool,
@@ -112,9 +155,9 @@ struct App {
 impl App {
     fn new(shared: Arc<Mutex<Shared>>, ctx: &egui::Context) -> Self {
         let devices = scan_keyboards().unwrap_or_default();
-        let (rules, default_layer, current_device) = {
+        let (rules, default_layer, current_device, mouse_enabled, mouse_default_profile) = {
             let s = shared.lock().unwrap();
-            (s.rules.clone(), s.default_layer, s.device.clone())
+            (s.rules.clone(), s.default_layer, s.device.clone(), s.mouse_enabled, s.mouse_default_profile)
         };
 
         let selected_device = current_device.as_ref().and_then(|d| {
@@ -128,6 +171,9 @@ impl App {
             selected_device,
             rules,
             default_layer,
+            mouse_enabled,
+            mouse_default_profile,
+            new_mouse_profile: None,
             autostart: autostart::is_enabled(),
             start_minimized: AppConfig::load().start_minimized,
             always_on_top: AppConfig::load().always_on_top,
@@ -160,13 +206,15 @@ impl App {
             product_id: d.product_id,
             serial_number: d.serial_number.clone(),
         });
-        AppConfig { rules: self.rules.clone(), device, default_layer: self.default_layer, start_minimized: self.start_minimized, always_on_top: self.always_on_top }.save();
+        AppConfig { rules: self.rules.clone(), device, default_layer: self.default_layer, mouse_enabled: self.mouse_enabled, mouse_default_profile: self.mouse_default_profile, start_minimized: self.start_minimized, always_on_top: self.always_on_top }.save();
     }
 
     fn sync_shared(&self) {
         let mut s = self.shared.lock().unwrap();
         s.rules = self.rules.clone();
         s.default_layer = self.default_layer;
+        s.mouse_enabled = self.mouse_enabled;
+        s.mouse_default_profile = self.mouse_default_profile;
         s.device = self.selected_device.and_then(|i| self.devices.get(i)).cloned();
     }
 }
@@ -181,6 +229,20 @@ fn layer_combo(ui: &mut egui::Ui, id_source: impl std::hash::Hash + std::fmt::De
                 if ui.selectable_value(layer, l, format!("Layer {l}")).clicked() {
                     changed = true;
                 }
+            }
+        });
+    changed
+}
+
+fn mouse_combo(ui: &mut egui::Ui, id_source: impl std::hash::Hash + std::fmt::Debug, profile: &mut Option<u8>, none_label: &str) -> bool {
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id_source)
+        .selected_text(profile.map_or(none_label.to_string(), |p| format!("Profile {}", p + 1)))
+        .width(LAYER_COMBO_WIDTH)
+        .show_ui(ui, |ui| {
+            changed |= ui.selectable_value(profile, None, none_label).clicked();
+            for p in 0..MOUSE_PROFILE_COUNT {
+                changed |= ui.selectable_value(profile, Some(p), format!("Profile {}", p + 1)).clicked();
             }
         });
     changed
@@ -342,6 +404,16 @@ impl eframe::App for App {
                         .italics(),
                     );
                 }
+
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(&mut self.mouse_enabled, "Also switch VGN mouse profile")
+                    .on_hover_text("Sends the profile of the matching rule to a VGN/Compx mouse (3554:*). Set up the buttons of each profile in VGN's web driver first.")
+                    .changed()
+                {
+                    self.sync_shared();
+                    self.persist();
+                }
             });
 
             ui.add_space(4.0);
@@ -363,6 +435,10 @@ impl eframe::App for App {
                             .add_enabled(!self.new_pattern.is_empty(), egui::Button::new("+ Add").min_size(egui::vec2(ROW_BUTTON_WIDTH, 0.0)))
                             .clicked();
 
+                        if self.mouse_enabled {
+                            mouse_combo(ui, "new_mouse_profile", &mut self.new_mouse_profile, "Mouse: default");
+                        }
+
                         layer_combo(ui, "new_layer", &mut self.new_layer);
 
                         let pattern_width = ui.available_width().max(120.0);
@@ -377,6 +453,7 @@ impl eframe::App for App {
                         self.rules.push(Rule {
                             pattern: std::mem::take(&mut self.new_pattern),
                             layer: self.new_layer,
+                            mouse_profile: self.new_mouse_profile,
                         });
 
                         self.sync_shared();
@@ -443,13 +520,31 @@ impl eframe::App for App {
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
-                            layer_combo(
+                            let mut default_changed = false;
+
+                            if self.mouse_enabled {
+                                let mut profile = Some(self.mouse_default_profile);
+                                if mouse_combo(ui, "default_mouse_profile", &mut profile, "") {
+                                    self.mouse_default_profile = profile.unwrap_or(0);
+                                    default_changed = true;
+                                }
+
+                                ui.label(weak("Default mouse", 12.0));
+                                ui.add_space(8.0);
+                            }
+
+                            default_changed |= layer_combo(
                                 ui,
                                 "default_layer",
                                 &mut self.default_layer,
                             );
 
-                            ui.label(weak("Default layer", 12.0));
+                            ui.label(weak("Default keyboard layer", 12.0));
+
+                            if default_changed {
+                                self.sync_shared();
+                                self.persist();
+                            }
                         },
                     );
                 });
@@ -484,6 +579,9 @@ impl eframe::App for App {
                         ui.add_sized([DRAG_HANDLE_WIDTH, 18.0], egui::Label::new(""));
                         ui.add_sized([PATTERN_FIELD_WIDTH, 18.0], egui::Label::new(weak("Pattern", 11.0)));
                         ui.add_sized([LAYER_COMBO_WIDTH, 18.0], egui::Label::new(weak("Layer", 11.0)));
+                        if self.mouse_enabled {
+                            ui.add_sized([LAYER_COMBO_WIDTH, 18.0], egui::Label::new(weak("Mouse", 11.0)));
+                        }
                         ui.add_space(8.0);
                         ui.label(weak("Action", 11.0));
                     });
@@ -522,6 +620,10 @@ impl eframe::App for App {
                                             ("layer", i),
                                             &mut rule.layer,
                                         ) {
+                                            changed = true;
+                                        }
+
+                                        if self.mouse_enabled && mouse_combo(ui, ("mouse", i), &mut rule.mouse_profile, "Default") {
                                             changed = true;
                                         }
 
@@ -626,6 +728,17 @@ impl eframe::App for App {
                     ui.label(s.last_layer_sent.map(|l| l.to_string()).unwrap_or_else(|| "-".to_string()));
                 });
 
+                if self.mouse_enabled {
+                    ui.horizontal(|ui| {
+                        ui.label(weak("Last sent mouse profile:", 12.0));
+                        ui.label(s.last_profile_sent.map(|p| (p + 1).to_string()).unwrap_or_else(|| "-".to_string()));
+                    });
+                }
+
+                if let Some(err) = &s.mouse_error {
+                    ui.colored_label(egui::Color32::from_rgb(200, 60, 60), format!("Mouse error: {err}"));
+                }
+
                 if let Some(err) = &s.hid_error {
                     ui.add_space(4.0);
 
@@ -679,10 +792,14 @@ fn main() {
     let shared = Arc::new(Mutex::new(Shared {
         rules: cfg.rules,
         default_layer: cfg.default_layer,
+        mouse_enabled: cfg.mouse_enabled,
+        mouse_default_profile: cfg.mouse_default_profile,
         device: selected_device.and_then(|i| devices.get(i)).cloned(),
         last_title: None,
         last_layer_sent: None,
+        last_profile_sent: None,
         hid_error: None,
+        mouse_error: None,
     }));
     spawn_matcher(shared.clone());
 
