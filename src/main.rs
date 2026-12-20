@@ -279,7 +279,10 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.add(egui::Image::from_texture(&self.icon_texture).max_size(egui::vec2(32.0, 32.0)));
                 ui.vertical(|ui| {
-                    ui.heading("layerhook");
+                    ui.horizontal(|ui| {
+                        ui.heading("layerhook");
+                        ui.label(weak(concat!("v", env!("CARGO_PKG_VERSION")), 12.0));
+                    });
                     ui.label(weak("Automatic QMK layer switching", 12.0));
                 });
 

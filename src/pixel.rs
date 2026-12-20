@@ -15,8 +15,8 @@ fn dist2(a: [u8; 3], b: [i32; 3]) -> i32 {
     (0..3).map(|i| (a[i] as i32 - b[i]).pow(2)).sum()
 }
 
-/// First and last pixel of the first row of a binary PPM (P6).
-fn ppm_ends(ppm: &[u8]) -> Option<([u8; 3], [u8; 3])> {
+/// Pixel (x, y) of a binary PPM (P6).
+fn ppm_pixel(ppm: &[u8], x: usize, y: usize) -> Option<[u8; 3]> {
     let mut pos = 0;
     let mut field = || {
         while ppm.get(pos)?.is_ascii_whitespace() {
@@ -32,11 +32,13 @@ fn ppm_ends(ppm: &[u8]) -> Option<([u8; 3], [u8; 3])> {
         return None;
     }
     let w: usize = field()?.parse().ok()?;
-    let _h: usize = field()?.parse().ok()?;
+    let h: usize = field()?.parse().ok()?;
     let _max = field()?;
-    let data = ppm.get(pos + 1..)?;
-    let px = |x: usize| data.get(x * 3..x * 3 + 3).map(|p| [p[0], p[1], p[2]]);
-    Some((px(0)?, px(w.checked_sub(1)?)?))
+    if x >= w || y >= h {
+        return None;
+    }
+    let i = pos + 1 + (y * w + x) * 3;
+    ppm.get(i..i + 3).map(|p| [p[0], p[1], p[2]])
 }
 
 fn decode(marker: [u8; 3], code: [u8; 3]) -> Option<&'static str> {
@@ -53,10 +55,12 @@ pub fn read_state() -> Option<&'static str> {
         .ok()
         .and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<i32>().ok()?, y.trim().parse::<i32>().ok()?))))
         .unwrap_or((0, 0));
-    // marker centre (6,18) .. state centre (18,18): both blocks are 12 px, the state row sits below KeyGlow's
-    let region = format!("{},{} 13x1", ox + 6, oy + 18);
+    // grim returns physical pixels whatever the monitor scale is, and the addon sizes its blocks in physical pixels:
+    // marker centre (6,18), state centre (18,18). 40x30 logical px covers that at any scale >= 1.
+    let region = format!("{ox},{oy} 40x30");
     let out = std::process::Command::new("grim").args(["-g", &region, "-t", "ppm", "-"]).output().ok()?;
-    let (marker, code) = ppm_ends(&out.stdout)?;
+    let marker = ppm_pixel(&out.stdout, 6, 18)?;
+    let code = ppm_pixel(&out.stdout, 18, 18)?;
     decode(marker, code)
 }
 
@@ -71,17 +75,22 @@ mod tests {
 
     #[test]
     fn decodes_ppm_and_states() {
-        let mut ppm = b"P6\n13 1\n255\n".to_vec();
-        for x in 0..13 {
-            ppm.extend(match x {
-                0 => [255, 0, 255],
-                12 => [0, 250, 5],
-                _ => [9, 9, 9],
-            });
+        let (w, h) = (40, 30);
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for y in 0..h {
+            for x in 0..w {
+                ppm.extend(match (x, y) {
+                    (6, 18) => [255, 8, 255],
+                    (18, 18) => [8, 250, 5],
+                    _ => [9, 9, 9],
+                });
+            }
         }
-        let (m, c) = ppm_ends(&ppm).unwrap();
+        let m = ppm_pixel(&ppm, 6, 18).unwrap();
+        let c = ppm_pixel(&ppm, 18, 18).unwrap();
         assert_eq!(decode(m, c), Some("chat"));
-        assert_eq!(decode([0, 0, 0], c), None); // no marker, nothing drawn
+        assert_eq!(decode(ppm_pixel(&ppm, 0, 0).unwrap(), c), None); // no marker, nothing drawn
         assert_eq!(decode(m, [0, 0, 0]), None);
+        assert!(ppm_pixel(&ppm, 40, 0).is_none());
     }
 }
