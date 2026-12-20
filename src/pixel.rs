@@ -3,10 +3,10 @@
 //! in place of the window title, so ordinary rules can switch layers on mail / auction house / chat.
 
 const MARKER: [i32; 3] = [255, 0, 255];
-// keep in sync with Lotterie.lua (LayerSignal)
+// keep in sync with Lotterie.lua (LayerSignal); only 0/255 channels, mid values may get shifted by colour management
 const STATES: [(&str, [i32; 3]); 4] = [
-    ("mail", [255, 128, 0]),
-    ("auction", [0, 128, 255]),
+    ("mail", [255, 0, 0]),
+    ("auction", [0, 0, 255]),
     ("chat", [0, 255, 0]),
     ("whisper", [255, 255, 0]),
 ];
